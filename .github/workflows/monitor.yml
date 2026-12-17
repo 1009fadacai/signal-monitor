@@ -1,0 +1,67 @@
+name: signal-monitor
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "check=連線檢查, test=發 1 則測試訊息, run=正式跑一輪"
+        type: choice
+        options: [check, test, run]
+        default: check
+
+concurrency:
+  group: signal-monitor
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      # 手動觸發 mode=check：只測連線和價格
+      - name: connectivity check
+        if: inputs.mode == 'check'
+        run: python monitor.py --check
+
+      # 手動觸發 mode=test：發 1 則測試訊息
+      - name: telegram test
+        if: inputs.mode == 'test'
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          FORCE_TEST: "1"
+        run: python monitor.py
+
+      # 排程 或 手動 mode=run：正式跑，去重狀態用 cache 保存
+      - name: restore state
+        if: github.event_name == 'schedule' || inputs.mode == 'run'
+        uses: actions/cache/restore@v4
+        with:
+          path: state.json
+          key: state-${{ github.run_id }}
+          restore-keys: state-
+
+      - name: run monitor
+        if: github.event_name == 'schedule' || inputs.mode == 'run'
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: python monitor.py
+
+      - name: save state
+        if: always() && (github.event_name == 'schedule' || inputs.mode == 'run')
+        uses: actions/cache/save@v4
+        with:
+          path: state.json
+          key: state-${{ github.run_id }}
