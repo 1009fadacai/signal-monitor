@@ -52,9 +52,23 @@ PB_LEN, PB_MULT, PB_OB, PB_OS = 100, 2.0, 1.0, 0.0
 WR_LEN, WR_OB, WR_OS = 100, -20.0, -80.0
 LWMA_PERIOD, LWMA_WEIGHT = 20, 20
 
+# ---------- 去重狀態 ----------
+# key = 標的|週期|信號|K線時間，value = 推送時間。舊格式的狀態不能用，第一輪會靜默重建
 STATE = pathlib.Path("state.json")
-last_signal = json.loads(STATE.read_text()) if STATE.exists() else {}
+_raw = json.loads(STATE.read_text()) if STATE.exists() else {}
+STATE_OK = _raw.get("_v") == 2
+last_signal = _raw if STATE_OK else {"_v": 2}
 SESSION = requests.Session()
+
+
+def save_state():
+    STATE.write_text(json.dumps(last_signal))
+
+
+def prune_state(days=10):
+    cutoff = int(time.time()) - days * 86400
+    for k in [k for k, v in last_signal.items() if k != "_v" and v < cutoff]:
+        del last_signal[k]
 
 
 # ---------- 網路 ----------
@@ -76,17 +90,22 @@ def send_tg(text):
             continue
         r.raise_for_status()
         return
+    raise RuntimeError("Telegram 限流，重試失敗")
 
 
 def hl_post(body):
-    for attempt in range(4):
-        r = SESSION.post(HL_URL, json=body, timeout=20)
-        if r.status_code == 429:  # 被限流，等久一點再試
+    for attempt in range(5):
+        try:
+            r = SESSION.post(HL_URL, json=body, timeout=20)
+        except requests.exceptions.RequestException:
+            time.sleep(3 * (attempt + 1))   # 連線中斷，稍等再試
+            continue
+        if r.status_code == 429 or r.status_code >= 500:
             time.sleep(10 * (attempt + 1))
             continue
         r.raise_for_status()
         return r.json()
-    raise RuntimeError("Hyperliquid 限流（429），重試失敗")
+    raise RuntimeError("Hyperliquid 請求重試失敗")
 
 
 def fetch_df(coin, tf):
@@ -210,20 +229,23 @@ def scan(label, coin, tf, silent):
             sigs = [("TEST 測試訊號", int(df["t"].iloc[ic]))]
         else:
             sigs = check_signals(df, ic, il)
+        # 去重 key 包含 K 線時間：每一根 K 線的每一種信號只會推一次
         new = [(s, t) for s, t in sigs
-               if FORCE_TEST or last_signal.get(f"{label}|{tf}|{s}") != t]
+               if FORCE_TEST or f"{label}|{tf}|{s}|{t}" not in last_signal]
         if sigs:
             print(f"{label} {tf}: {[s for s, _ in sigs]}")
         if new:
-            if not FORCE_TEST:
-                for s, t in new:
-                    last_signal[f"{label}|{tf}|{s}"] = t
             if not silent:
                 send_tg(
                     f"{label} {tf}\n"
                     + "\n".join(f"• {s}（K線 {fmt_time(t)}）" for s, t in new)
                     + f"\n現價 {price}"
                 )
+                print(f"  -> 已推送 {label} {tf}: {[s for s, _ in new]}")
+            if not FORCE_TEST:  # 推送成功（或靜默模式）才記錄；推送失敗下一輪會重試
+                stamp = int(time.time())
+                for s, t in new:
+                    last_signal[f"{label}|{tf}|{s}|{t}"] = stamp
     except Exception as e:
         print(f"{label} {tf} 失敗: {e}")
 
@@ -242,8 +264,10 @@ def check():
 def run_once(targets, silent):
     for label, coin, tf in targets:
         scan(label, coin, tf, silent)
+        save_state()          # 每掃一個就存檔，中途被中斷也不會重複推送
         time.sleep(REQUEST_GAP)
-    STATE.write_text(json.dumps(last_signal))
+    prune_state()
+    save_state()
 
 
 def main():
@@ -253,8 +277,8 @@ def main():
     targets = [(label, coin, tf) for tf in TIMEFRAMES for label, coin in SYMBOLS.items()]
     if FORCE_TEST:
         targets = targets[:1]
-    # 第一次執行（沒有 state.json）：只記錄現有信號、不推送，避免一次爆量
-    silent = not STATE.exists() and not FORCE_TEST
+    # 沒有可用的狀態（第一次或舊格式）：只記錄現有信號、不推送，避免一次爆量
+    silent = not STATE_OK and not FORCE_TEST
     while True:
         t0 = time.time()
         run_once(targets, silent)
